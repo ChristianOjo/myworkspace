@@ -196,14 +196,12 @@ export async function cancelMyBooking(
   const now = opts?.now || new Date();
 
   const guard = await withOrg(pool, input.orgId, async (client) => {
+    // Lock the booking row first. Postgres rejects FOR UPDATE on a query with
+    // GROUP BY/aggregates, so the payment total is read in a separate query.
     const lock = await client.query(
-      `SELECT b.id, b.status, b.user_id, lower(b.period) AS start,
-              COALESCE(SUM(CASE WHEN p.kind = 'payment' THEN p.amount_cents ELSE 0 END), 0)
-              - COALESCE(SUM(CASE WHEN p.kind = 'refund' THEN ABS(p.amount_cents) ELSE 0 END), 0) AS net_paid
+      `SELECT b.id, b.status, b.user_id, lower(b.period) AS start
        FROM bookings b
-       LEFT JOIN payments p ON p.booking_id = b.id
        WHERE b.id = $1
-       GROUP BY b.id
        FOR UPDATE`,
       [input.bookingId]
     );
@@ -217,7 +215,14 @@ export async function cancelMyBooking(
     if (new Date(booking.start).getTime() <= now.getTime()) {
       return fail(422, 'policy_violation', 'This booking has already started', 'already_started');
     }
-    if (Number(booking.net_paid) > 0) {
+    const paidRes = await client.query(
+      `SELECT COALESCE(SUM(CASE WHEN p.kind = 'payment' THEN p.amount_cents ELSE 0 END), 0)
+            - COALESCE(SUM(CASE WHEN p.kind = 'refund' THEN ABS(p.amount_cents) ELSE 0 END), 0) AS net_paid
+       FROM payments p
+       WHERE p.booking_id = $1`,
+      [input.bookingId]
+    );
+    if (Number(paidRes.rows[0].net_paid) > 0) {
       return fail(422, 'policy_violation', 'Paid bookings are cancelled by staff', 'paid_booking_cancel');
     }
     return { ok: true as const };
